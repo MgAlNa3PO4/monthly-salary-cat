@@ -1,0 +1,948 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>月薪喵 - 桌面宠物</title>
+    <style>
+        /* ==================== 全局样式 ==================== */
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        html, body {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            /* 透明背景 — Electron 窗口透明的基础 */
+            background: transparent;
+            /* 禁止文本选中，提升拖拽体验 */
+            user-select: none;
+            -webkit-user-select: none;
+            -moz-user-select: none;
+            -ms-user-select: none;
+            cursor: default;
+        }
+
+        /* ==================== 宠物容器 ==================== */
+        /*
+         * 宠物在 Electron 窗口内的定位：
+         * - 窗口大小: 160×200 (main.js 中定义)
+         * - 宠物容器: 150×150，位于窗口底部
+         * - 上方 50px 空间留给对话气泡
+         * - 宠物通过 IPC 通知主进程移动整个窗口来实现桌面上的拖拽
+         */
+        #pet-container {
+            position: absolute;
+            bottom: 0;
+            left: 5px;
+            width: 150px;
+            height: 150px;
+            cursor: grab;
+            -webkit-user-drag: none;
+            user-select: none;
+            -webkit-user-select: none;
+            pointer-events: auto;
+            will-change: transform;
+        }
+
+        /* 拖拽中的光标样式 */
+        #pet-container.dragging {
+            cursor: grabbing;
+        }
+
+        /* 宠物图片 */
+        #pet-img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            pointer-events: none;
+            -webkit-user-drag: none;
+            image-rendering: auto;
+            /* 图片切换时的淡入淡出效果 */
+            opacity: 1;
+            transition: opacity 0.15s ease;
+        }
+
+        #pet-img.switching {
+            opacity: 0.6;
+        }
+
+        /* ==================== 趣味气泡 ==================== */
+        /*
+         * 气泡定位在宠物容器正上方
+         * 使用 absolute 定位相对于 body（即 Electron 窗口）
+         */
+        #speech-bubble {
+            position: absolute;
+            pointer-events: none;
+            opacity: 0;
+            transform: translate(-50%, -100%) translateY(-5px);
+            transition: opacity 0.3s ease, transform 0.3s ease;
+
+            /* 气泡外观 */
+            background: rgba(255, 255, 255, 0.95);
+            color: #333;
+            padding: 8px 16px;
+            border-radius: 20px;
+            font-size: 13px;
+            font-weight: 500;
+            font-family: 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', sans-serif;
+            white-space: nowrap;
+            box-shadow: 0 2px 16px rgba(0, 0, 0, 0.15);
+            letter-spacing: 1px;
+        }
+
+        /* 气泡下方的小三角箭头 */
+        #speech-bubble::after {
+            content: '';
+            position: absolute;
+            bottom: -8px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 0;
+            height: 0;
+            border-left: 8px solid transparent;
+            border-right: 8px solid transparent;
+            border-top: 8px solid rgba(255, 255, 255, 0.95);
+        }
+
+        /* 气泡显示状态 */
+        #speech-bubble.show {
+            opacity: 1;
+            transform: translate(-50%, -100%) translateY(0);
+        }
+
+        /* ==================== 右键菜单 ==================== */
+        #context-menu {
+            position: fixed;
+            /* fixed 相对于视口，不受窗口大小限制 */
+            z-index: 1000001;
+            background: rgba(255, 255, 255, 0.98);
+            border-radius: 12px;
+            box-shadow: 0 4px 24px rgba(0, 0, 0, 0.18), 0 1px 4px rgba(0, 0, 0, 0.08);
+            padding: 6px 0;
+            min-width: 130px;
+            opacity: 0;
+            pointer-events: none;
+            transform: scale(0.85);
+            transition: opacity 0.18s ease, transform 0.18s ease;
+            font-family: 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', sans-serif;
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+        }
+
+        #context-menu.show {
+            opacity: 1;
+            pointer-events: auto;
+            transform: scale(1);
+        }
+
+        .context-menu-item {
+            padding: 10px 20px;
+            cursor: pointer;
+            font-size: 13px;
+            color: #333;
+            transition: background 0.15s ease, color 0.15s ease;
+            list-style: none;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .context-menu-item:hover {
+            background: #f5f5f5;
+            color: #000;
+        }
+
+        .context-menu-item:active {
+            background: #e8e8e8;
+        }
+
+        .context-menu-divider {
+            height: 1px;
+            background: #eee;
+            margin: 4px 12px;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- ==================== 宠物元素 ==================== -->
+    <div id="pet-container" title="🐱 月薪喵 — 点击摸摸，拖拽移动，右键菜单" aria-label="桌面宠物月薪喵">
+        <img
+            id="pet-img"
+            src="./2.gif"
+            alt="月薪喵（睡觉中）"
+            draggable="false"
+        >
+    </div>
+
+    <!-- ==================== 趣味对话气泡 ==================== -->
+    <div id="speech-bubble" aria-hidden="true"></div>
+
+    <!-- ==================== 右键菜单 ==================== -->
+    <div id="context-menu" role="menu" aria-label="宠物菜单">
+        <div class="context-menu-item" data-action="reset" role="menuitem">
+            <span>🔄</span> 重置位置
+        </div>
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-item" data-action="exit" role="menuitem">
+            <span>❌</span> 退出宠物
+        </div>
+    </div>
+
+    <script>
+    (function() {
+        'use strict';
+
+        // ============================================================
+        //  检测运行环境
+        // ============================================================
+        // 如果通过 Electron 运行，window.electronAPI 可用
+        // 如果直接在浏览器打开，则降级为浏览器内演示模式
+        var isElectron = !!(window.electronAPI && window.electronAPI.moveWindow);
+
+        if (!isElectron) {
+            console.log('[月薪喵] ℹ️ 浏览器模式运行（非 Electron）');
+            console.log('[月薪喵] 💡 拖拽范围限制在窗口内，桌面漂移功能需 Electron 环境');
+        } else {
+            console.log('[月薪喵] ✅ Electron 桌面模式运行');
+        }
+
+        // ============================================================
+        //  DOM 元素引用
+        // ============================================================
+        var petContainer = document.getElementById('pet-container');
+        var petImg        = document.getElementById('pet-img');
+        var speechBubble  = document.getElementById('speech-bubble');
+        var contextMenu   = document.getElementById('context-menu');
+
+        // ============================================================
+        //  全局状态变量
+        // ============================================================
+
+        // --- 拖拽相关状态 ---
+        // 注意：拖拽必须用 screen 坐标（屏幕绝对坐标），不能用 client 坐标。
+        // 因为拖拽时整个窗口在移动，client（相对窗口）坐标会随窗口移动而变化，
+        // 用它算增量会形成正反馈循环导致宠物"跑飞"。screen 坐标不受窗口移动影响。
+        var isDragging     = false;
+        var lastScreenX    = 0;       // 上一帧鼠标/触摸的屏幕 X 坐标
+        var lastScreenY    = 0;       // 上一帧鼠标/触摸的屏幕 Y 坐标
+        var dragStartX     = 0;       // 拖拽开始时鼠标的屏幕 X
+        var dragStartY     = 0;       // 拖拽开始时鼠标的屏幕 Y
+        var totalDragDist  = 0;       // 累计拖拽欧几里得距离（用于区分点击和拖拽）
+        var hasMoved       = false;
+
+        // --- 动画切换相关 ---
+        var animTimer      = null;
+        var isPlayingAnim  = false;
+        var ANIM_DURATION  = 1500;    // 捂嘴动画持续时间（毫秒）
+
+        // --- 自动走动相关 ---
+        var walkFrameId    = null;
+        var walkDirection  = 1;
+        var walkPaused     = false;
+        var walkPauseUntil = 0;
+        var WALK_SPEED     = 0.4;
+        var isWalking      = false;
+        // 走动模式下使用虚拟坐标表示窗口在桌面上的位置
+        var walkVirtualX   = 0;
+        var walkVirtualY   = 0;
+
+        // --- 气泡相关 ---
+        var bubbleTimer = null;
+
+        // --- 防抖 ---
+        var lastClickTime  = 0;
+        var CLICK_DEBOUNCE = 400;
+
+        // ============================================================
+        //  GIF 素材加载检测
+        // ============================================================
+        function checkGifLoaded(src, name) {
+            var testImg = new Image();
+            testImg.onload = function() {
+                console.log('[月薪喵] ✅ ' + name + ' (' + src + ') 加载成功！');
+            };
+            testImg.onerror = function() {
+                console.warn('[月薪喵] ⚠️ ' + name + ' (' + src + ') 加载失败！');
+                console.warn('[月薪喵] 请检查文件是否存在于: ' + new URL(src, window.location.href).href);
+            };
+            testImg.src = src;
+        }
+
+        checkGifLoaded('./1.gif', '捂嘴动画');
+        checkGifLoaded('./2.gif', '睡觉动画');
+
+        petImg.addEventListener('error', function() {
+            console.warn('[月薪喵] ⚠️ 运行时图片加载失败: ' + petImg.src);
+        });
+
+        // ============================================================
+        //  动画切换逻辑
+        // ============================================================
+
+        /**
+         * 切换到捂嘴动画（1.gif）
+         *
+         * 逻辑流程：
+         * 1. 清除旧的返回定时器（连续点击重置计时）
+         * 2. 切换 src 到 1.gif
+         * 3. ANIM_DURATION 毫秒后自动切回 2.gif（睡觉状态）
+         */
+        function playCoverMouthAnim() {
+            if (animTimer) {
+                clearTimeout(animTimer);
+                animTimer = null;
+            }
+
+            petImg.classList.add('switching');
+            petImg.src = './1.gif';
+            petImg.alt = '月薪喵（捂嘴中）';
+            isPlayingAnim = true;
+
+            setTimeout(function() {
+                petImg.classList.remove('switching');
+            }, 150);
+
+            animTimer = setTimeout(function() {
+                petImg.classList.add('switching');
+                petImg.src = './2.gif';
+                petImg.alt = '月薪喵（睡觉中）';
+                isPlayingAnim = false;
+                animTimer = null;
+
+                setTimeout(function() {
+                    petImg.classList.remove('switching');
+                }, 150);
+
+                console.log('[月薪喵] 💤 动画结束，切回睡觉状态');
+            }, ANIM_DURATION);
+
+            console.log('[月薪喵] 🎬 播放捂嘴动画');
+        }
+
+        /** 强制切回睡觉状态 */
+        function resetToSleepAnim() {
+            if (animTimer) {
+                clearTimeout(animTimer);
+                animTimer = null;
+            }
+            petImg.src = './2.gif';
+            petImg.alt = '月薪喵（睡觉中）';
+            isPlayingAnim = false;
+            petImg.classList.remove('switching');
+        }
+
+        // ============================================================
+        //  趣味气泡逻辑
+        // ============================================================
+
+        var BUBBLE_MESSAGES = [
+            '我真的特别爱你~',
+            '为什么你会落泪~',
+            '抱抱我好不好~',
+            '今天也要开心呀~',
+            '你笑起来最好看了~',
+            '我会一直陪着你的~',
+            '辛苦啦，喝口水吧~',
+            '喵~ 最喜欢你了',
+            '不要难过嘛，有我在~',
+            '你是我的小太阳呀~',
+            '好想你呀，喵~',
+            '摸摸头，乖乖~',
+            '今天也超级爱你~',
+            '别皱眉啦，笑一个~',
+            '永远和你在一起，喵~'
+        ];
+
+        /**
+         * 在宠物头顶显示对话气泡
+         *
+         * 气泡定位：水平居中于宠物容器，垂直在宠物顶部上方
+         *
+         * @param {string} [message] - 消息内容，不传则随机
+         */
+        function showBubble(message) {
+            var msg = message || BUBBLE_MESSAGES[Math.floor(Math.random() * BUBBLE_MESSAGES.length)];
+
+            var petRect = petContainer.getBoundingClientRect();
+
+            speechBubble.textContent = msg;
+            speechBubble.style.left = (petRect.left + petRect.width / 2) + 'px';
+            speechBubble.style.top  = (petRect.top - 10) + 'px';
+            speechBubble.classList.add('show');
+
+            if (bubbleTimer) {
+                clearTimeout(bubbleTimer);
+            }
+
+            bubbleTimer = setTimeout(function() {
+                speechBubble.classList.remove('show');
+                bubbleTimer = null;
+            }, 2500);
+
+            console.log('[月薪喵] 💬 气泡: "' + msg + '"');
+        }
+
+        // ============================================================
+        //  坐标工具函数
+        // ============================================================
+
+        /**
+         * 从鼠标或触摸事件提取统一坐标
+         *
+         * 同时返回 client（相对窗口）和 screen（相对屏幕）两套坐标：
+         * - client：用于气泡/菜单等窗口内定位
+         * - screen：用于拖拽增量计算（不受窗口移动影响，关键！）
+         */
+        function getEventCoords(e) {
+            var src = e;
+            if (e.touches && e.touches.length > 0) {
+                src = e.touches[0];
+            } else if (e.changedTouches && e.changedTouches.length > 0) {
+                src = e.changedTouches[0];
+            }
+            return {
+                clientX: src.clientX,
+                clientY: src.clientY,
+                screenX: src.screenX,
+                screenY: src.screenY
+            };
+        }
+
+        // ============================================================
+        //  拖拽逻辑（核心！）
+        // ============================================================
+
+        /**
+         * 拖拽开始
+         *
+         * 记录起始坐标，为区分"点击"和"拖拽"做准备。
+         *
+         * Electron 模式：
+         * - 拖拽时通过 IPC 发送鼠标位移增量给主进程
+         * - 主进程移动整个 Electron 窗口
+         * - 宠物在窗口内的位置保持不变
+         *
+         * 浏览器模式：
+         * - 拖拽时移动宠物容器在窗口内的位置
+         * - 使用 position: fixed，受窗口边界限制
+         */
+        function onDragStart(e) {
+            e.preventDefault();
+            e.stopPropagation();
+
+            var coords = getEventCoords(e);
+
+            lastScreenX = coords.screenX;
+            lastScreenY = coords.screenY;
+            dragStartX  = coords.screenX;
+            dragStartY  = coords.screenY;
+
+            isDragging    = true;
+            totalDragDist = 0;
+            hasMoved      = false;
+
+            petContainer.classList.add('dragging');
+            hideContextMenu();
+
+            // Electron 模式：交给主进程做光标跟随定位（DPI 安全）
+            if (isElectron) {
+                window.electronAPI.dragStart();
+            }
+
+            console.log('[月薪喵] 🖐 拖拽开始');
+        }
+
+        /**
+         * 拖拽移动
+         *
+         * Electron 模式 — 移动整个桌面窗口：
+         * ┌──────────────────────────────────────────┐
+         * │  桌面                                    │
+         * │                                          │
+         * │    ┌──────────┐  鼠标向右移动 20px        │
+         * │    │ 🐱 宠物  │  → 窗口整体右移 20px      │
+         * │    └──────────┘                          │
+         * │  Electron窗口                            │
+         * └──────────────────────────────────────────┘
+         */
+        function onDragMove(e) {
+            if (!isDragging) return;
+
+            e.preventDefault();
+
+            var coords = getEventCoords(e);
+            // 用屏幕绝对坐标算增量，不受窗口移动影响 —— 这是跟手的关键
+            var deltaX = coords.screenX - lastScreenX;
+            var deltaY = coords.screenY - lastScreenY;
+
+            // 累计移动距离（同样用屏幕坐标）
+            totalDragDist = Math.sqrt(
+                Math.pow(coords.screenX - dragStartX, 2) +
+                Math.pow(coords.screenY - dragStartY, 2)
+            );
+
+            if (totalDragDist > 1) {
+                hasMoved = true;
+            }
+
+            // ---- 移动窗口/宠物 ----
+            if (isElectron) {
+                // Electron 模式：窗口定位由主进程的光标轮询负责，
+                // 这里不再发送增量（避免 DPI 放大导致"飘走"）。
+                // 仅靠上面的 totalDragDist 区分点击 / 拖拽。
+            } else {
+                // 浏览器模式：移动宠物在窗口内的位置
+                movePetInBrowser(deltaX, deltaY);
+            }
+
+            // 更新上一帧位置（用于浏览器模式增量 & 距离统计）
+            lastScreenX = coords.screenX;
+            lastScreenY = coords.screenY;
+        }
+
+        /**
+         * 浏览器模式下的宠物移动（降级方案）
+         *
+         * 直接修改宠物容器的 fixed 定位，
+         * 用窗口边界限制范围。
+         */
+        function movePetInBrowser(deltaX, deltaY) {
+            var rect = petContainer.getBoundingClientRect();
+            var newLeft = rect.left + deltaX;
+            var newTop  = rect.top  + deltaY;
+
+            var petW = petContainer.offsetWidth;
+            var petH = petContainer.offsetHeight;
+            var maxX = window.innerWidth  - petW;
+            var maxY = window.innerHeight - petH;
+
+            newLeft = Math.max(0, Math.min(newLeft, maxX));
+            newTop  = Math.max(0, Math.min(newTop, maxY));
+
+            petContainer.style.position = 'fixed';
+            petContainer.style.left     = newLeft + 'px';
+            petContainer.style.top      = newTop  + 'px';
+            petContainer.style.bottom   = 'auto';
+        }
+
+        /**
+         * 拖拽结束
+         */
+        function onDragEnd(e) {
+            if (!isDragging) return;
+
+            if (e) {
+                e.preventDefault();
+            }
+
+            isDragging = false;
+            petContainer.classList.remove('dragging');
+
+            // Electron 模式：通知主进程停止光标跟随
+            if (isElectron) {
+                window.electronAPI.dragEnd();
+            }
+
+            console.log('[月薪喵] ✋ 拖拽结束，总移动: ' +
+                totalDragDist.toFixed(1) + 'px');
+        }
+
+        // ============================================================
+        //  点击判断逻辑
+        // ============================================================
+
+        /**
+         * 点击处理（区分拖拽和点击）
+         *
+         * 判定规则：累计移动距离 < 5px → 点击；否则 → 拖拽
+         * 5px 容差避免轻微手抖被误判为拖拽
+         */
+        function onClick(e) {
+            var now = Date.now();
+            if (now - lastClickTime < CLICK_DEBOUNCE) {
+                return; // 防抖
+            }
+
+            if (hasMoved || totalDragDist >= 5) {
+                console.log('[月薪喵] ↕️ 拖拽操作（' +
+                    totalDragDist.toFixed(1) + 'px），忽略点击');
+                return;
+            }
+
+            lastClickTime = now;
+            console.log('[月薪喵] 👆 检测到点击！');
+
+            playCoverMouthAnim();
+            showBubble();
+        }
+
+        // ============================================================
+        //  右键菜单逻辑
+        // ============================================================
+
+        function showContextMenu(mx, my) {
+            contextMenu.style.left = mx + 'px';
+            contextMenu.style.top  = my + 'px';
+            contextMenu.classList.add('show');
+
+            requestAnimationFrame(function() {
+                var menuRect = contextMenu.getBoundingClientRect();
+                var winW = window.innerWidth;
+                var winH = window.innerHeight;
+
+                var adjustedX = mx;
+                var adjustedY = my;
+
+                if (menuRect.right > winW - 5) {
+                    adjustedX = winW - menuRect.width - 10;
+                }
+                if (menuRect.bottom > winH - 5) {
+                    adjustedY = winH - menuRect.height - 10;
+                }
+                adjustedX = Math.max(5, adjustedX);
+                adjustedY = Math.max(5, adjustedY);
+
+                contextMenu.style.left = adjustedX + 'px';
+                contextMenu.style.top  = adjustedY + 'px';
+            });
+
+            setTimeout(function() {
+                document.addEventListener('click',     hideContextMenu, { once: true, capture: true });
+                document.addEventListener('contextmenu', hideContextMenu, { once: true, capture: true });
+                document.addEventListener('touchstart', hideContextMenu, { once: true, capture: true });
+            }, 50);
+
+            console.log('[月薪喵] 📋 打开右键菜单');
+        }
+
+        function hideContextMenu() {
+            if (contextMenu.classList.contains('show')) {
+                contextMenu.classList.remove('show');
+            }
+        }
+
+        function onContextMenuItemClick(e) {
+            var actionEl = e.target.closest('[data-action]');
+            if (!actionEl) return;
+
+            var action = actionEl.getAttribute('data-action');
+            hideContextMenu();
+
+            switch (action) {
+                case 'reset':
+                    resetPetToDefault();
+                    break;
+                case 'exit':
+                    exitPet();
+                    break;
+            }
+        }
+
+        /**
+         * 重置宠物到默认位置（右下角）
+         */
+        function resetPetToDefault() {
+            if (isElectron) {
+                window.electronAPI.resetWindowPosition();
+            } else {
+                var defaultX = window.innerWidth  - petContainer.offsetWidth  - 20;
+                var defaultY = window.innerHeight - petContainer.offsetHeight - 20;
+                petContainer.style.position = 'fixed';
+                petContainer.style.left     = defaultX + 'px';
+                petContainer.style.top      = defaultY + 'px';
+                petContainer.style.bottom   = 'auto';
+            }
+            resetToSleepAnim();
+            console.log('[月薪喵] 🔄 已重置位置');
+        }
+
+        /**
+         * 退出宠物
+         */
+        function exitPet() {
+            console.log('[月薪喵] 👋 退出程序');
+
+            showBubble('拜拜~ 喵~');
+
+            if (bubbleTimer) clearTimeout(bubbleTimer);
+
+            petContainer.style.transition = 'opacity 0.6s ease';
+            petContainer.style.opacity = '0';
+
+            setTimeout(function() {
+                if (isElectron) {
+                    // Electron 模式：通过 IPC 退出
+                    window.electronAPI.quitApp();
+                } else {
+                    // 浏览器模式：尝试关闭窗口
+                    window.close();
+                    setTimeout(function() {
+                        if (!window.closed) {
+                            petContainer.style.opacity = '1';
+                            alert('🐱 月薪喵 提示\n\n浏览器安全策略限制了自动关闭窗口。\n请手动关闭此标签页。');
+                        }
+                    }, 500);
+                }
+            }, 700);
+        }
+
+        // 暴露重置函数给托盘菜单调用
+        window.resetPetToDefault = resetPetToDefault;
+
+        // ============================================================
+        //  自动走动功能
+        // ============================================================
+
+        /**
+         * 启动宠物自动走动
+         *
+         * Electron 模式：通过 IPC 移动窗口位置
+         * 浏览器模式：移动容器在窗口内的位置
+         *
+         * 走动特征：
+         * - 屏幕底部水平移动
+         * - 碰壁反弹
+         * - 随机变向和暂停
+         * - 拖拽或动画播放时自动暂停
+         */
+        function startAutoWalk() {
+            if (isWalking) return;
+
+            // 初始化走动虚拟坐标（记录窗口在桌面上的位置）
+            if (isElectron) {
+                // 在 Electron 中，窗口位置由主进程管理
+                // 我们只能通过跟踪增量来推算大致位置
+                walkVirtualX = 0;
+                walkVirtualY = 0;
+            }
+
+            isWalking = true;
+            walkPaused = false;
+            walkPauseUntil = 0;
+
+            console.log('[月薪喵] 🚶 自动走动已启动');
+
+            function walkLoop(timestamp) {
+                if (!isWalking) return;
+
+                if (isDragging || isPlayingAnim) {
+                    walkFrameId = requestAnimationFrame(walkLoop);
+                    return;
+                }
+
+                // 随机暂停（休息 1~3 秒）
+                if (walkPaused) {
+                    if (timestamp < walkPauseUntil) {
+                        walkFrameId = requestAnimationFrame(walkLoop);
+                        return;
+                    }
+                    walkPaused = false;
+                    if (Math.random() < 0.5) {
+                        walkDirection *= -1;
+                    }
+                }
+
+                // 随机变向
+                if (Math.random() < 0.015) {
+                    walkDirection *= -1;
+                }
+
+                // 随机暂停
+                if (Math.random() < 0.008) {
+                    var pauseDuration = 1000 + Math.random() * 3000;
+                    walkPaused = true;
+                    walkPauseUntil = timestamp + pauseDuration;
+                }
+
+                if (!walkPaused) {
+                    if (isElectron) {
+                        // Electron 模式：移动窗口
+                        window.electronAPI.moveWindow(
+                            walkDirection * WALK_SPEED,
+                            Math.sin(timestamp / 2000) * 0.3  // 微小上下浮动
+                        );
+                    } else {
+                        // 浏览器模式：移动容器
+                        var rect = petContainer.getBoundingClientRect();
+                        var newLeft = rect.left + walkDirection * WALK_SPEED;
+                        var newTop  = window.innerHeight - petContainer.offsetHeight - 10
+                                      + Math.sin(timestamp / 2000) * 3;
+
+                        var petW = petContainer.offsetWidth;
+                        var maxX = window.innerWidth - petW;
+
+                        if (newLeft <= 0 || newLeft >= maxX) {
+                            walkDirection *= -1;
+                        }
+
+                        newLeft = Math.max(0, Math.min(newLeft, maxX));
+
+                        petContainer.style.position = 'fixed';
+                        petContainer.style.left     = newLeft + 'px';
+                        petContainer.style.top      = newTop + 'px';
+                        petContainer.style.bottom   = 'auto';
+                    }
+                }
+
+                walkFrameId = requestAnimationFrame(walkLoop);
+            }
+
+            walkFrameId = requestAnimationFrame(walkLoop);
+        }
+
+        function stopAutoWalk() {
+            isWalking = false;
+            if (walkFrameId) {
+                cancelAnimationFrame(walkFrameId);
+                walkFrameId = null;
+            }
+            walkPaused = false;
+            console.log('[月薪喵] 🛑 自动走动已停止');
+        }
+
+        function toggleAutoWalk() {
+            if (isWalking) {
+                stopAutoWalk();
+            } else {
+                startAutoWalk();
+            }
+        }
+
+        // 暴露给托盘菜单调用
+        window.toggleAutoWalk = toggleAutoWalk;
+
+        // ============================================================
+        //  窗口大小变化处理
+        // ============================================================
+        function onWindowResize() {
+            // 确保宠物在可视范围内（浏览器模式）
+            if (!isElectron) {
+                var rect = petContainer.getBoundingClientRect();
+                var petW = petContainer.offsetWidth;
+                var petH = petContainer.offsetHeight;
+                var maxX = window.innerWidth  - petW;
+                var maxY = window.innerHeight - petH;
+
+                var newLeft = Math.max(0, Math.min(rect.left, maxX));
+                var newTop  = Math.max(0, Math.min(rect.top,  maxY));
+
+                petContainer.style.position = 'fixed';
+                petContainer.style.left     = newLeft + 'px';
+                petContainer.style.top      = newTop  + 'px';
+                petContainer.style.bottom   = 'auto';
+            }
+        }
+
+        // ============================================================
+        //  事件绑定
+        // ============================================================
+
+        // ---- 鼠标事件 ----
+        petContainer.addEventListener('mousedown', onDragStart);
+        document.addEventListener('mousemove', onDragMove);
+        document.addEventListener('mouseup',   onDragEnd);
+        petContainer.addEventListener('click', onClick);
+
+        // ---- 触摸事件 ----
+        petContainer.addEventListener('touchstart', onDragStart, { passive: false });
+        document.addEventListener('touchmove',  onDragMove,  { passive: false });
+        document.addEventListener('touchend', function(e) {
+            onDragEnd(e);
+            onClick(e);  // 触摸结束后手动判断点击
+        });
+        document.addEventListener('touchcancel', function(e) {
+            if (isDragging) {
+                onDragEnd(e);
+            }
+        });
+
+        // ---- 右键菜单 ----
+        petContainer.addEventListener('contextmenu', function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            showContextMenu(e.clientX, e.clientY);
+        });
+
+        var menuItems = contextMenu.querySelectorAll('.context-menu-item');
+        for (var i = 0; i < menuItems.length; i++) {
+            menuItems[i].addEventListener('click', onContextMenuItemClick);
+        }
+
+        // ---- 窗口事件 ----
+        window.addEventListener('resize', onWindowResize);
+
+        // ---- 键盘快捷键 ----
+        window.addEventListener('keydown', function(e) {
+            var tag = document.activeElement ? document.activeElement.tagName : '';
+            var isInputFocused = (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT');
+
+            switch (e.key) {
+                case 'Escape':
+                    hideContextMenu();
+                    if (isWalking) {
+                        stopAutoWalk();
+                    }
+                    break;
+                case 'r':
+                case 'R':
+                    if (!isInputFocused) {
+                        resetPetToDefault();
+                    }
+                    break;
+                case 'w':
+                case 'W':
+                    if (!isInputFocused) {
+                        toggleAutoWalk();
+                    }
+                    break;
+            }
+        });
+
+        // ============================================================
+        //  初始化
+        // ============================================================
+        function init() {
+            // 宠物在窗口内的位置（Electron 模式下固定在底部）
+            // CSS 默认 bottom: 0, left: 5px 已经设置好
+
+            // 确保初始状态为睡觉动画
+            resetToSleepAnim();
+
+            console.log('');
+            console.log('🐱 ╔══════════════════════════════════════╗');
+            console.log('🐱 ║     月 薪 喵  桌 面 宠 物           ║');
+            console.log('🐱 ║     已就绪，喵~  ( =^･ω･^= )       ║');
+            console.log('🐱 ╚══════════════════════════════════════╝');
+            console.log('');
+            console.log('[月薪喵] 🏃 运行模式: ' + (isElectron ? 'Electron（桌面）' : '浏览器（演示）'));
+            console.log('[月薪喵] 🖱  操作说明:');
+            console.log('[月薪喵]     🖐  拖拽 — 按住宠物移动到桌面任意位置');
+            console.log('[月薪喵]     👆  点击 — 单击播放捂嘴动画 + 随机气泡');
+            console.log('[月薪喵]     🖱  右键 — 打开菜单（重置位置 / 退出）');
+            console.log('[月薪喵] ⌨  快捷键:');
+            console.log('[月薪喵]     [R] — 重置位置');
+            console.log('[月薪喵]     [W] — 切换自动走动');
+            console.log('[月薪喵]     [ESC] — 关闭菜单 / 停止走动');
+            console.log('');
+
+            // 延迟 1 秒显示问候气泡
+            setTimeout(function() {
+                showBubble('呼噜... Zzz... 喵~');
+            }, 1000);
+        }
+
+        // ============================================================
+        //  启动！
+        // ============================================================
+        init();
+
+    })();
+    </script>
+</body>
+</html>
